@@ -37,8 +37,8 @@ counter:
   # 当前样例 data/videos/demo.mp4 为 720x404（商店通道），横线放在画面中下部
   line: [40, 300, 680, 300]
   count_mode: "both"         # both 双向都计 / in 只计正向 / out 只计反向
-  positive_label: "in"       # 正向穿越的名称（用于报表语义）
-  negative_label: "out"
+  positive_label: "进"       # 正向穿越的名称（用于报表与画面标注）
+  negative_label: "出"
   min_displacement: 4        # 中心点单帧位移小于该值不参与判定，抑制抖动
   cooldown: 15               # 同一 ID 重复计数保护帧数
 

@@ -249,10 +249,9 @@ print(result["total_in"], result["total_out"])
 
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `--tracker` | str | `bytetrack.yaml` | 追踪配置。`bytetrack.yaml` 速度快；`botsort.yaml` 带 ReID，跨遮挡更稳但更慢 |
-| `--track-buffer` | int | `30` | 轨迹丢失后保留帧数。遮挡频繁时调到 50~60；画面切换快时调小 |
+| `--tracker` | str | `configs/bytetrack.yaml` | 追踪参数文件。项目自带一份调优版；换 `botsort.yaml` 可启用带 ReID 的追踪（更稳但更慢） |
 
-> 更细的阈值（`track_high_thresh`、`new_track_thresh`、`match_thresh`）在 `configs/default.yaml` 的 `tracker` 段中调整。
+> `track_buffer`（轨迹丢失后保留帧数）等追踪细节直接在 `configs/bytetrack.yaml` 里改，**不再提供命令行参数**——因为这些值必须和帧率匹配，写在配置里更不容易出错。样例视频 60fps，取 90 帧 ≈ 1.5 秒；若换成 30fps 视频，应改为 45。
 
 ### 7.4 计数参数
 
@@ -294,12 +293,11 @@ output/run_20261126_143000/
 
 | 字段 | 含义 |
 | --- | --- |
-| `frame_index` | 发生穿越的帧号 |
+| `frame_index` | 发生穿越的源帧号 |
 | `timestamp_ms` | 相对视频开头的毫秒时间戳 |
 | `track_id` | 该行人的轨迹 ID（ByteTrack 分配） |
-| `x1,y1,x2,y2` | 穿越当帧的检测框坐标 |
-| `conf` | 该框置信度 |
 | `direction` | `in`（进入）或 `out`（离开） |
+| `px, py` | 穿越点坐标（脚点连线与计数线的交点） |
 | `total_in / total_out / occupancy` | 事件发生后的累计进、累计出、当前在场人数 |
 
 ### 8.2 逐帧统计表 `frames_*.csv`
@@ -399,8 +397,22 @@ OpenCV 的 `putText` 不支持中文，`Visualizer.put_text_cn` 已用 PIL 处�
 python -c "import cv2; c=cv2.VideoCapture('data/videos/demo.mp4'); print(c.get(3), c.get(4))"
 ```
 
-**Q7：权重下载失败？**
-手动下载 `yolov8n.pt` 放到项目根目录或 `data/models/`，用 `-m` 指定绝对/相对路径。
+**Q7：权重下载失败（卡在 `Downloading https://github.com/.../yolov8n.pt`）？**
+国内网络访问 GitHub Release 常被重置，ultralytics 的自动下载会一直挂着。直接从镜像拿：
+
+```bash
+curl -L -o data/models/yolov8n.pt \
+  "https://hf-mirror.com/Ultralytics/YOLOv8/resolve/main/yolov8n.pt"
+```
+
+然后确认配置里 `detector.model` 指向 `data/models/yolov8n.pt`。
+
+**Q8：同一批人算出的人数是画面人数的好几倍，怎么办？**
+先看 ID 是否在跳。诊断指标：统计"存活时间 < 0.5 秒的轨迹 ID 数量"，如果占比高，说明跟踪断轨，一个人被拆成多个 ID。按顺序排查：
+
+1. `configs/bytetrack.yaml` 的 `track_buffer` 是否与视频帧率匹配（经验值 `1.5 × fps`）。60fps 用 30 帧只有半秒，必然断轨；
+2. 降低 `--conf` 到 0.25，减少远处行人的漏检断档；
+3. 若画面里人挤人、互相遮挡严重，换 `--tracker botsort.yaml`（带 ReID，更稳但更慢）。
 
 ---
 

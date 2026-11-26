@@ -1,0 +1,17 @@
+# ByteTrack 追踪参数（本项目的调优版本）
+# 用法：configs/default.yaml -> tracker.config: "configs/bytetrack.yaml"
+#
+# 与 ultralytics 内置 bytetrack.yaml 的差异：
+#   track_buffer: 30 -> 90
+#     原因：内置值按 30fps 估算（30 帧 ≈ 1 秒）。本项目样例视频是 60fps，
+#     30 帧只有 0.5 秒，人一旦被货架遮挡就断轨、换个新 ID，导致重复计数。
+#     按"帧数 ≈ 1.5 × fps"折算，60fps 取 90。
+#   其余参数保持官方默认，避免一次改太多无法归因。
+
+tracker_type: bytetrack
+track_high_thresh: 0.5    # 高分检测框阈值，用于第一次匹配
+track_low_thresh: 0.1     # 低分检测框阈值，用于第二次匹配（抗遮挡的关键）
+new_track_thresh: 0.6     # 新建轨迹所需的置信度
+track_buffer: 90          # 轨迹丢失后保留帧数（60fps 下 ≈ 1.5 秒）
+match_thresh: 0.8         # 匹配代价阈值，越小越严格
+fuse_score: True          # 匹配时融合检测置信度
