@@ -74,6 +74,9 @@ class Pipeline:
             device=str(det_cfg["device"]),
             classes=det_cfg.get("classes"),
         )
+        # 预热：CUDA 首次调用有 10 s 左右的初始化开销，必须在计时开始前吃掉，
+        # 否则短片段跑出来的 FPS 会被首帧拖到个位数
+        self.detector.warmup()
 
         # 3) 追踪（复用检测器的模型实例，不重复加载权重）
         self.tracker = ByteTracker(

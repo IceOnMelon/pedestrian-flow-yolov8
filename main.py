@@ -11,10 +11,35 @@
 import argparse
 import os
 import sys
+from pathlib import Path
 
 from src.config import Config
 from src.pipeline import Pipeline
 from src.utils import is_video_file, parse_line
+
+# 项目根目录：所有配置里的相对路径都以它为基准，而不是当前工作目录
+ROOT = Path(__file__).resolve().parent
+
+
+def _resolve(path_str: str) -> str:
+    """相对路径优先按 cwd 解析，找不到再回退到项目根目录。
+
+    这样从 D:\\SE_CourseDesign 下执行 `python pedestrian_flow/main.py` 也能正常工作，
+    不必强制先 cd 进项目目录。
+    """
+    p = Path(str(path_str))
+    if p.is_absolute() or p.exists():
+        return str(p)
+    candidate = ROOT / p
+    return str(candidate) if candidate.exists() else str(p)
+
+
+def _resolve_config_paths(config: Config) -> None:
+    """把配置里所有路径项统一解析成可用路径（含模型、追踪配置、输出目录）。"""
+    config.source["path"] = _resolve(config.source.get("path", ""))
+    config.detector["model"] = _resolve(config.detector.get("model", ""))
+    config.tracker["config"] = _resolve(config.tracker.get("config", ""))
+    config.output["dir"] = _resolve(config.output.get("dir", "output"))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -78,9 +103,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
 
-    if not os.path.isfile(args.config):
-        print(f"[WARN] 配置文件不存在：{args.config}，将使用内置默认配置", file=sys.stderr)
-    config = Config.from_yaml(args.config)
+    config_path = _resolve(args.config)
+    if not os.path.isfile(config_path):
+        print(f"[WARN] 配置文件不存在：{args.config}（已在当前目录与项目根目录下查找），"
+              f"将使用内置默认配置", file=sys.stderr)
+    config = Config.from_yaml(config_path)
 
     overrides = {k: v for k, v in vars(args).items() if v is not None}
     if "line" in overrides:
@@ -91,6 +118,8 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 2
     config.merge_overrides(overrides)
+    # 相对路径统一以项目根目录为基准，避免"必须先 cd 进项目"的隐性要求
+    _resolve_config_paths(config)
 
     # 输入只接受本地视频文件，启动前先做一次友好校验，避免深层报错
     video_path = str(config.source.get("path", ""))

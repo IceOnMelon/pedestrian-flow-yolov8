@@ -173,6 +173,14 @@ python main.py -s data/videos/demo.mp4
 
 标注后的视频与 CSV 会写入 `output/run_YYYYmmdd_HHMMSS/`。
 
+> **工作目录说明**：程序以**项目根目录**（`main.py` 所在目录）为基准解析 `configs/`、`data/`、`output/` 等相对路径，因此在任意目录下执行都可以：
+> ```bash
+> python D:/SE_CourseDesign/pedestrian_flow/main.py --max-frames 300
+> ```
+> 但**必须用项目虚拟环境里的解释器**（`venv\Scripts\python.exe`），否则会提示找不到 `torch` / `cv2`。
+> IDE 里同理：VS Code 按 `Ctrl+Shift+P` → `Python: Select Interpreter` → 选 `.\venv\Scripts\python.exe`；
+> PyCharm 在 `Settings → Python Interpreter` 里指向同一个文件。
+
 ### 6.2 实时显示 + 指定计数线
 
 ```bash
@@ -407,7 +415,19 @@ curl -L -o data/models/yolov8n.pt \
 
 然后确认配置里 `detector.model` 指向 `data/models/yolov8n.pt`。
 
-**Q8：同一批人算出的人数是画面人数的好几倍，怎么办？**
+**Q9：报 `[WARN] 配置文件不存在` + `[ERROR] 找不到视频文件`？**
+先确认两件事：
+1. 用的是不是 **venv 里的解释器**（`venv\Scripts\python.exe`）。用系统 Python 会出现"能读到配置但 import 失败"的混合症状；
+2. 是否在**别的目录**下运行。本版本已把相对路径解析改为以项目根目录为基准，若仍报错，说明 `-s` 指定的文件本身不存在，用绝对路径试试：
+
+```bash
+python main.py -s "D:/SE_CourseDesign/pedestrian_flow/data/videos/demo.mp4"
+```
+
+**Q10：跑 100 帧显示 FPS 只有 10 左右，是不是显卡没用上？**
+不是。CUDA 首次调用有约 10 秒初始化开销，`Pipeline.build()` 里已调用 `warmup()` 把它挡在计时之外。若你在自己的脚本里直接调 `model.track()`，记得先跑一次空推理，否则短片段测出来的 FPS 没有参考价值。
+
+**Q11：同一批人算出的人数是画面人数的好几倍，怎么办？**
 先看 ID 是否在跳。诊断指标：统计"存活时间 < 0.5 秒的轨迹 ID 数量"，如果占比高，说明跟踪断轨，一个人被拆成多个 ID。按顺序排查：
 
 1. `configs/bytetrack.yaml` 的 `track_buffer` 是否与视频帧率匹配（经验值 `1.5 × fps`）。60fps 用 30 帧只有半秒，必然断轨；
