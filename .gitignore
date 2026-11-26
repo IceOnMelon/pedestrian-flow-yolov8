@@ -23,6 +23,13 @@ output/*
 !output/logs/.gitkeep
 !output/reports/.gitkeep
 
+# ---------- 日志 ----------
+*.log
+install.log
+
+# ---------- 工作区数据 ----------
+.workbuddy/
+
 # ---------- 编辑器 / 系统 ----------
 .idea/
 .vscode/
