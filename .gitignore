@@ -1,0 +1,30 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# ---------- 模型权重（体积大，不入库） ----------
+*.pt
+*.onnx
+*.engine
+
+# ---------- 数据与输出 ----------
+data/videos/*
+!data/videos/.gitkeep
+data/models/*
+!data/models/.gitkeep
+output/*
+!output/videos/.gitkeep
+!output/logs/.gitkeep
+!output/reports/.gitkeep
+
+# ---------- 编辑器 / 系统 ----------
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
