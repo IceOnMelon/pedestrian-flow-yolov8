@@ -1,0 +1,11 @@
+# 统一换行符，避免 Windows 下出现“文件已修改但 diff 为空”的假改动
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.yaml text eol=lf
+
+# 二进制文件不做换行转换
+*.mp4 binary
+*.pt binary
+*.png binary
+*.jpg binary
