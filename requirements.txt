@@ -1,30 +1,34 @@
 # ============================================================
-# 基于 YOLOv8 + ByteTrack 的行人检测与客流统计系统
+# 基于 YOLOv8 + ByteTrack 的行人/车辆检测与进入统计系统
 # Python 依赖清单
-# 建议环境：Python 3.9 ~ 3.11（推荐 3.10）
-# 安装：pip install -r requirements.txt
-# 注意：PyTorch 请先按 README 第 2 步选择 CPU / CUDA 版本安装，
-#       本文件中的 torch 仅作版本下限约束。
+#
+# 安装顺序建议：
+#   1) pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#      （有 NVIDIA 显卡则换成 cu121 / cu124 源）
+#   2) pip install -r requirements.txt
+#
+# 说明：Windows 上 lap 可能编译失败，可改用 pip install lapx
+#       （import 名仍为 lap，ByteTrack 可直接使用）。
 # ============================================================
 
 # ---------- 深度学习推理与追踪 ----------
-ultralytics==8.3.40        # YOLOv8 检测 + 内置 ByteTrack/BoT-SORT 追踪器
-torch>=2.0.0               # 推理后端（CPU 版或 CUDA 版，见 README）
-torchvision>=0.15.0        # torch 配套视觉库
-lap>=0.5.12                # ByteTrack 匈牙利匹配所需的线性分配库
+ultralytics>=8.3.0        # YOLOv8 检测 + 内置 ByteTrack/BoT-SORT 追踪器
+torch>=2.0.0              # 推理后端（CPU 版或 CUDA 版，见 README）
+torchvision>=0.15.0       # torch 配套视觉库
+lap>=0.5.12               # ByteTrack 匈牙利匹配所需的线性分配库（或 lapx）
 
 # ---------- 视频与数值计算 ----------
-opencv-python==4.10.0.84   # 视频读取、绘制、编码输出
-numpy>=1.24.0,<3.0.0       # 矩阵与坐标运算
+opencv-python>=4.8.0      # 视频读取、绘制、编码输出
+numpy>=1.24.0             # 矩阵与坐标运算
 
 # ---------- 配置与数据处理 ----------
-pyyaml>=6.0                # 读取 configs/default.yaml
-pandas>=2.0.0              # 客流日志的统计与报表导出
-tqdm>=4.66.0               # 进度条
+pyyaml>=6.0               # 读取 configs/default.yaml
+pandas>=2.0.0             # 客流日志的统计与报表导出（可选）
+tqdm>=4.66.0              # 进度条
 
 # ---------- 报表与图表（生成课程设计图表时使用，可选） ----------
-openpyxl>=3.1.0            # 导出 Excel 客流报表
-matplotlib>=3.7.0          # 绘制客流曲线图
+openpyxl>=3.1.0           # 导出 Excel 客流报表
+matplotlib>=3.7.0         # 绘制客流曲线图
 
 # ---------- 测试（可选） ----------
 pytest>=7.4.0

@@ -1,10 +1,13 @@
-"""检测模块：封装 YOLOv8 行人检测，输出与追踪模块解耦的 Detection 结构。
+"""检测模块：封装 YOLOv8 多类别检测（行人 + 车辆），输出 Detection 结构。
 
-只负责「一帧 -> 若干行人框」，不做帧间关联，也不做绘制，
-便于单独做 mAP/召回率测试，以及替换为其它检测器。
+只负责「一帧 -> 若干目标框」，不做帧间关联，也不做绘制，
+便于单独做精度评测，以及替换为其它检测器。
 
 字段与坐标约定见 docs/数据契约.md 第 3.1 节：
     Detection.center 固定为「框底边中点」(脚点)，不得改为几何中心。
+
+历史说明：本模块原名为 PersonDetector，只检测 person；为了支持车辆，
+主类改名为 YoloDetector，并保留 PersonDetector 别名，旧代码仍可导入。
 """
 
 from __future__ import annotations
@@ -16,6 +19,8 @@ from typing import List, Optional, Sequence
 
 import numpy as np
 
+from .classes import category_of, class_name, class_name_cn
+
 
 @dataclass
 class Detection:
@@ -23,7 +28,7 @@ class Detection:
 
     xyxy: tuple          # (x1, y1, x2, y2) 像素坐标
     conf: float          # 置信度
-    cls_id: int          # 类别 ID
+    cls_id: int          # 类别 ID（COCO）
 
     def __post_init__(self) -> None:
         self.xyxy = tuple(float(v) for v in self.xyxy)
@@ -48,6 +53,19 @@ class Detection:
     def area(self) -> float:
         return max(0.0, self.width) * max(0.0, self.height)
 
+    @property
+    def class_name(self) -> str:
+        return class_name(self.cls_id)
+
+    @property
+    def class_name_cn(self) -> str:
+        return class_name_cn(self.cls_id)
+
+    @property
+    def category(self) -> str:
+        """person / vehicle / other。"""
+        return category_of(self.cls_id)
+
     def is_valid(self) -> bool:
         """坐标有限、面积为正、置信度在 [0,1] 内才算有效检测。"""
         return (
@@ -61,19 +79,19 @@ class Detection:
         return {"xyxy": list(self.xyxy), "conf": self.conf, "cls_id": self.cls_id}
 
 
-class PersonDetector:
+class YoloDetector:
     """YOLOv8 检测器：模型只加载一次，供检测与追踪共用。"""
 
     def __init__(
         self,
-        model_path: str = "yolov8n.pt",
-        conf: float = 0.35,
+        model_path: str = "data/models/yolov8n.pt",
+        conf: float = 0.25,
         iou: float = 0.5,
-        imgsz: int = 640,
+        imgsz: int = 1280,
         device: str = "cpu",
-        classes: Optional[Sequence[int]] = (0,),
+        classes: Optional[Sequence[int]] = (0, 1, 2, 3, 5, 7),
     ):
-        """classes 默认 (0,) 表示只保留 COCO 的 person 类。"""
+        """classes 默认同时保留行人（0）与常见车辆（1/2/3/5/7）。"""
         if not 0.0 <= conf <= 1.0:
             raise ValueError(f"conf 必须在 [0,1] 内，当前 {conf}")
         if not 0.0 < iou <= 1.0:
@@ -159,3 +177,7 @@ class PersonDetector:
         if d.isdigit():
             return int(d)
         return d
+
+
+# 向后兼容：旧代码/文档里仍可能使用 PersonDetector
+PersonDetector = YoloDetector

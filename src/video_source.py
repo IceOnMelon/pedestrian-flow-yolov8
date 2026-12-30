@@ -48,6 +48,7 @@ class VideoSource:
         self._cap: Optional[cv2.VideoCapture] = None
         self._fps = 25.0
         self._size: Tuple[int, int] = (0, 0)
+        self._native_size: Tuple[int, int] = (0, 0)
         self._frame_count = 0
 
         self._next_raw = 0        # 下一个待读取的原始帧序号
@@ -75,6 +76,7 @@ class VideoSource:
         if w <= 0 or h <= 0:
             cap.release()
             raise ValueError(f"无法读取视频分辨率：{self._path}")
+        self._native_size = (w, h)
         self._size = self._resize if self._resize else (w, h)
 
         self._frame_count = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
@@ -161,6 +163,15 @@ class VideoSource:
     def size(self) -> Tuple[int, int]:
         """(width, height)，已应用 resize。"""
         return self._size
+
+    @property
+    def native_size(self) -> Tuple[int, int]:
+        """视频文件的原始 (width, height)，未应用 resize。
+
+        配置里的统计区域按原始分辨率填写，Pipeline 再用 native_size -> size
+        的比例换算到实际处理帧，避免改 resize 后 ROI 错位。
+        """
+        return self._native_size
 
     @property
     def frame_count(self) -> int:

@@ -1,9 +1,12 @@
-"""追踪模块：基于 ByteTrack 为每帧行人分配稳定 track_id。
+"""追踪模块：基于 ByteTrack 为每帧目标分配稳定 track_id。
 
 ByteTrack 的核心是「二次匹配」：先用高分框匹配已有轨迹，
 再用低分框与未匹配轨迹做 IoU 关联，从而在遮挡、模糊时仍保持 ID 不变。
 本项目直接复用 ultralytics 内置的 ByteTrack 实现（tracker=bytetrack.yaml），
 本类负责：状态持久化、轨迹缓存、按 ID 提供历史中心点（供计数与轨迹绘制）。
+
+支持多类别：同一个 ByteTrack 实例同时追踪行人、小汽车、摩托车、公交车等，
+每条 Track 保留自己的 cls_id，计数模块据此区分行人与车辆。
 
 字段与坐标约定见 docs/数据契约.md 第 3.2 节：
     Track.center 固定为「框底边中点」(脚点)。
@@ -17,6 +20,8 @@ from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from .classes import category_of, class_name, class_name_cn
 
 Point = Tuple[float, float]
 
@@ -43,12 +48,39 @@ class Track:
         x1, _, x2, y2 = self.xyxy
         return (x1 + x2) / 2.0, y2
 
+    @property
+    def width(self) -> float:
+        return max(0.0, self.xyxy[2] - self.xyxy[0])
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.xyxy[3] - self.xyxy[1])
+
+    @property
+    def area(self) -> float:
+        return self.width * self.height
+
+    @property
+    def class_name(self) -> str:
+        return class_name(self.cls_id)
+
+    @property
+    def class_name_cn(self) -> str:
+        return class_name_cn(self.cls_id)
+
+    @property
+    def category(self) -> str:
+        """person / vehicle / other。"""
+        return category_of(self.cls_id)
+
     def to_dict(self) -> dict:
         return {
             "track_id": self.track_id,
             "xyxy": list(self.xyxy),
             "conf": self.conf,
             "cls_id": self.cls_id,
+            "class_name": self.class_name,
+            "category": self.category,
             "age": self.age,
             "center": list(self.center),
         }
@@ -62,9 +94,9 @@ class ByteTracker:
         model,
         tracker_cfg: str = "bytetrack.yaml",
         persist: bool = True,
-        conf: float = 0.35,
+        conf: float = 0.25,
         iou: float = 0.5,
-        imgsz: int = 640,
+        imgsz: int = 1280,
         device: str = "cpu",
         classes: Optional[Sequence[int]] = (0,),
         trail_length: int = 30,

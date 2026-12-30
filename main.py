@@ -1,11 +1,13 @@
 """命令行入口：解析参数 -> 合并配置 -> 启动 Pipeline。
 
-本系统只处理本地视频文件，输入用 -s/--source 指定视频路径。
+本系统处理本地视频文件，输入用 -s/--source 指定视频路径。
+默认统计「行人 + 车辆」首次进入统计区域的数量，每条轨迹只计一次。
 
 用法示例：
-    python main.py -s data/videos/demo.mp4 --show
-    python main.py -s data/videos/demo.mp4 --line 40,300,680,300 --count-mode in
-    python main.py -s data/videos/demo.mp4 --max-frames 600 --no-save-video
+    python main.py -s demo5.mp4
+    python main.py -s demo5.mp4 --show
+    python main.py -s demo5.mp4 --roi 60,240,2280,1400 --conf 0.3
+    python main.py -s demo5.mp4 --roi none --max-frames 300 --no-save-video
 """
 
 import argparse
@@ -15,7 +17,7 @@ from pathlib import Path
 
 from src.config import Config
 from src.pipeline import Pipeline
-from src.utils import is_video_file, parse_line
+from src.utils import is_video_file, parse_rect
 
 # 项目根目录：所有配置里的相对路径都以它为基准，而不是当前工作目录
 ROOT = Path(__file__).resolve().parent
@@ -24,7 +26,7 @@ ROOT = Path(__file__).resolve().parent
 def _resolve(path_str: str) -> str:
     """相对路径优先按 cwd 解析，找不到再回退到项目根目录。
 
-    这样从 D:\\SE_CourseDesign 下执行 `python pedestrian_flow/main.py` 也能正常工作，
+    这样从任意目录执行 `python 路径/main.py` 也能正常工作，
     不必强制先 cd 进项目目录。
     """
     p = Path(str(path_str))
@@ -39,19 +41,21 @@ def _resolve_config_paths(config: Config) -> None:
     config.source["path"] = _resolve(config.source.get("path", ""))
     config.detector["model"] = _resolve(config.detector.get("model", ""))
     config.tracker["config"] = _resolve(config.tracker.get("config", ""))
-    config.output["dir"] = _resolve(config.output.get("dir", "output"))
+    # 输出目录固定落在项目根目录下，避免从别的目录运行时结果散落各处
+    out = Path(str(config.output.get("dir", "output")))
+    config.output["dir"] = str(out if out.is_absolute() else ROOT / out)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pedestrian_flow",
-        description="基于 YOLOv8 + ByteTrack 的行人检测与客流统计系统",
+        description="基于 YOLOv8 + ByteTrack 的行人/车辆检测与进入统计系统",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
     # ---------- 输入（仅本地视频文件） ----------
-    parser.add_argument("-s", "--source", type=str, default=None,
-                        help="本地视频文件路径，如 data/videos/demo.mp4")
+    parser.add_argument("-s", "--source", type=str, default="demo5.mp4",
+                        help="本地视频文件路径，如 demo5.mp4")
     parser.add_argument("--loop", action="store_true", default=None,
                         help="视频播放结束后回到首帧循环（演示用）")
     parser.add_argument("--max-frames", type=int, default=None,
@@ -62,22 +66,31 @@ def build_parser() -> argparse.ArgumentParser:
     # ---------- 模型与推理 ----------
     parser.add_argument("-m", "--model", type=str, default=None,
                         help="YOLOv8 权重文件，如 data/models/yolov8n.pt")
-    parser.add_argument("--conf", type=float, default=None, help="置信度阈值")
+    parser.add_argument("--conf", type=float, default=None,
+                        help="置信度阈值，漏检多调低、误检多调高")
     parser.add_argument("--iou", type=float, default=None, help="NMS 的 IoU 阈值")
     parser.add_argument("--imgsz", type=int, default=None, help="推理输入尺寸（32 的倍数）")
     parser.add_argument("--device", type=str, default=None, help="cpu / 0 / 0,1")
     parser.add_argument("--classes", type=int, nargs="+", default=None,
-                        help="保留的类别 ID，默认 0（person）")
+                        help="保留的类别 ID，默认 0 1 2 3 5 7（行人 + 车辆）")
 
     # ---------- 追踪 ----------
     parser.add_argument("--tracker", type=str, default=None,
-                        help="追踪配置文件，默认 configs/bytetrack.yaml（可在其中调 track_buffer）")
+                        help="追踪配置文件，默认 configs/bytetrack.yaml")
 
-    # ---------- 计数 ----------
-    parser.add_argument("--line", type=str, default=None,
-                        help="计数线两端点，格式 x1,y1,x2,y2（像素）")
-    parser.add_argument("--count-mode", choices=["both", "in", "out"], default=None,
-                        help="计数方向：双向 / 只计进入 / 只计离开")
+    # ---------- 统计区域与去重 ----------
+    parser.add_argument("--roi", type=str, default=None,
+                        help="统计区域 x1,y1,x2,y2（按原始视频分辨率），如 60,240,2280,1400")
+    parser.add_argument("--no-roi", dest="roi", action="store_const", const="none",
+                        help="不限制统计区域，整帧都算")
+    parser.add_argument("--min-hits", type=int, default=None,
+                        help="轨迹连续出现多少帧后才允许计数（过滤误检）")
+    parser.add_argument("--dedupe-window", type=float, default=None,
+                        help="断轨换 ID 去重的时间窗（秒）")
+    parser.add_argument("--dedupe-iou", type=float, default=None,
+                        help="判定为同一目标的 IoU 阈值")
+    parser.add_argument("--dedupe-distance", type=float, default=None,
+                        help="判定为同一目标的中心距 / 目标高度 比例")
 
     # ---------- 输出与显示 ----------
     parser.add_argument("--output-dir", type=str, default=None,
@@ -88,19 +101,28 @@ def build_parser() -> argparse.ArgumentParser:
                         help="不保存标注视频")
     parser.add_argument("--show", action="store_true", default=None,
                         help="实时窗口显示（按 q 或 Esc 退出）")
+    parser.add_argument("--display-width", type=int, default=None,
+                        help="实时窗口最大宽度，默认 1280；0 表示原分辨率")
     parser.add_argument("--log-interval", type=int, default=None,
-                        help="每 N 帧写一条逐帧日志，0 表示只记录越线事件")
+                        help="每 N 帧写一条逐帧日志，0 表示只记录进入事件")
     parser.add_argument("--log-level", default=None,
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"], help="日志级别")
 
     # ---------- 配置 ----------
     parser.add_argument("-c", "--config", type=str, default="configs/default.yaml",
                         help="YAML 配置文件路径")
-    parser.add_argument("--version", action="version", version="pedestrian_flow 1.0.0")
+    parser.add_argument("--version", action="version", version="pedestrian_flow 2.0.0")
     return parser
 
 
 def main(argv=None) -> int:
+    # Windows 控制台默认 gbk，统一成 utf-8 才能正常打印中文统计结果
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:  # pragma: no cover - 非 TTY / 旧 Python
+        pass
+
     args = build_parser().parse_args(argv)
 
     config_path = _resolve(args.config)
@@ -110,14 +132,23 @@ def main(argv=None) -> int:
     config = Config.from_yaml(config_path)
 
     overrides = {k: v for k, v in vars(args).items() if v is not None}
-    if "line" in overrides:
-        try:
-            overrides["line"] = list(parse_line(overrides["line"]))
-        except ValueError as exc:
-            print(f"[ERROR] --line 参数非法：{exc}\n        正确格式：x1,y1,x2,y2，例如 40,300,680,300",
-                  file=sys.stderr)
-            return 2
+    no_roi = False
+    if "roi" in overrides:
+        raw = str(overrides["roi"]).strip()
+        if raw.lower() in ("none", "full", "off", ""):
+            no_roi = True
+            overrides.pop("roi")
+        else:
+            try:
+                overrides["roi"] = list(parse_rect(raw))
+            except ValueError as exc:
+                print(f"[ERROR] --roi 参数非法：{exc}\n"
+                      f"        正确格式：x1,y1,x2,y2，例如 60,240,2280,1400", file=sys.stderr)
+                return 2
+
     config.merge_overrides(overrides)
+    if no_roi:
+        config.counter["roi"] = None
     # 相对路径统一以项目根目录为基准，避免"必须先 cd 进项目"的隐性要求
     _resolve_config_paths(config)
 
@@ -125,7 +156,7 @@ def main(argv=None) -> int:
     video_path = str(config.source.get("path", ""))
     if not os.path.isfile(video_path):
         print(f"[ERROR] 找不到视频文件：{video_path}\n"
-              f"        请把视频放入 data/videos/ 并用 -s 指定路径。", file=sys.stderr)
+              f"        请把视频放入项目目录并用 -s 指定路径。", file=sys.stderr)
         return 2
     if not is_video_file(video_path):
         print(f"[ERROR] 不支持的文件类型：{video_path}\n"
@@ -149,13 +180,14 @@ def main(argv=None) -> int:
     finally:
         pipeline.release()
 
-    print("\n" + "=" * 52)
-    print(f"  进入 {result['total_in']} 人 | 离开 {result['total_out']} 人 | 在场 {result['occupancy']} 人")
+    print("\n" + "=" * 56)
+    print(f"  行人 {result['person_count']} 人 | 车辆 {result['vehicle_count']} 辆 | "
+          f"合计 {result['total_count']}")
     print(f"  处理 {result['frames']} 帧，{result['elapsed']:.1f}s，平均 {result['avg_fps']:.1f} fps")
     print(f"  结果目录：{result['run_dir']}")
     if result.get("video"):
         print(f"  标注视频：{result['video']}")
-    print("=" * 52)
+    print("=" * 56)
     return 0
 
 

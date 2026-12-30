@@ -1,9 +1,9 @@
-"""日志与存储模块：事件日志、逐帧明细、汇总报表。
+"""日志与存储模块：进入事件、逐帧明细、汇总报表。
 
 输出物（均位于本次运行的 run 目录下）：
-- logs/events_*.csv     越线事件明细（一次穿越一行）
-- logs/frames_*.csv     逐帧明细（按 log_interval 抽样）
-- logs/run_*.log        运行日志（文本，便于排查）
+- logs/events_*.csv      进入事件明细（一个新目标一行）
+- logs/frames_*.csv      逐帧明细（按 log_interval 抽样）
+- logs/run_*.log         运行日志（文本，便于排查）
 - reports/summary_*.json 运行汇总（参数快照 + 统计结果）
 
 CSV 使用 utf-8-sig 编码，Excel 直接打开不乱码。
@@ -14,24 +14,23 @@ from __future__ import annotations
 import csv
 import json
 import logging
-import os
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Optional
 
-from .counter import CounterState, CrossEvent
+from .counter import EntryEvent, EntryState
 
 
 class FlowLogger:
     """客流数据的记录器：顺序写入，close() 时统一收尾。"""
 
     EVENT_FIELDS = [
-        "frame_index", "timestamp_ms", "track_id", "direction",
-        "px", "py", "total_in", "total_out", "occupancy",
+        "frame_index", "timestamp_ms", "track_id", "cls_id", "class_name",
+        "category", "px", "py", "person_total", "vehicle_total", "total",
     ]
     FRAME_FIELDS = [
-        "frame_index", "timestamp_ms", "person_count",
-        "total_in", "total_out", "occupancy", "fps",
+        "frame_index", "timestamp_ms", "person_in_frame", "vehicle_in_frame",
+        "person_total", "vehicle_total", "total", "fps",
     ]
 
     def __init__(
@@ -89,8 +88,8 @@ class FlowLogger:
         self.frame_rows = 0
 
     # ------------------------------------------------------------------ 写入
-    def log_event(self, event: CrossEvent, state: CounterState) -> None:
-        """记录一次越线事件。"""
+    def log_event(self, event: EntryEvent, state: EntryState) -> None:
+        """记录一次"新目标进入"事件。"""
         self.event_count += 1
         if self._event_writer is None:
             return
@@ -99,19 +98,21 @@ class FlowLogger:
                 "frame_index": event.frame_index,
                 "timestamp_ms": event.timestamp_ms,
                 "track_id": event.track_id,
-                "direction": event.direction,
+                "cls_id": event.cls_id,
+                "class_name": event.class_name,
+                "category": event.category,
                 "px": round(float(event.point[0]), 1),
                 "py": round(float(event.point[1]), 1),
-                "total_in": state.total_in,
-                "total_out": state.total_out,
-                "occupancy": state.occupancy,
+                "person_total": event.person_total,
+                "vehicle_total": event.vehicle_total,
+                "total": event.total,
             })
             self._event_fp.flush()      # 逐条落盘，进程被 Ctrl+C 打断也不丢
         except OSError as exc:
             raise IOError(f"写入事件 CSV 失败（磁盘满或文件被占用）：{exc}") from exc
 
-    def log_frame(self, frame_index: int, timestamp_ms: int, person_count: int,
-                  state: CounterState, fps: float) -> None:
+    def log_frame(self, frame_index: int, timestamp_ms: int, person_in_frame: int,
+                  vehicle_in_frame: int, state: EntryState, fps: float) -> None:
         """记录逐帧统计（由调用方按 log_interval 控制频率）。"""
         if self._frame_writer is None:
             return
@@ -121,10 +122,11 @@ class FlowLogger:
         self._frame_writer.writerow({
             "frame_index": frame_index,
             "timestamp_ms": timestamp_ms,
-            "person_count": person_count,
-            "total_in": state.total_in,
-            "total_out": state.total_out,
-            "occupancy": state.occupancy,
+            "person_in_frame": person_in_frame,
+            "vehicle_in_frame": vehicle_in_frame,
+            "person_total": state.person_count,
+            "vehicle_total": state.vehicle_count,
+            "total": state.total,
             "fps": round(float(fps), 2),
         })
 
@@ -139,13 +141,14 @@ class FlowLogger:
         self.log_line(logging.WARNING, message)
 
     # ------------------------------------------------------------------ 收尾
-    def save_summary(self, config: Dict, state: CounterState, elapsed: float,
+    def save_summary(self, config: Dict, state: EntryState, elapsed: float,
                      fps: float, extra: Optional[Dict] = None) -> Path:
         """保存运行汇总 JSON，返回文件路径。"""
         data = {
-            "total_in": state.total_in,
-            "total_out": state.total_out,
-            "occupancy": state.occupancy,
+            "person_count": state.person_count,
+            "vehicle_count": state.vehicle_count,
+            "total_count": state.total,
+            "class_counts": dict(state.class_counts),
             "total_frames": state.frame_index + 1,
             "elapsed_sec": round(float(elapsed), 2),
             "avg_fps": round(float(fps), 2),

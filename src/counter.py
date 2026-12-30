@@ -1,15 +1,17 @@
-"""计数模块：判定轨迹是否穿越计数线，累计进/出人数。
+"""计数模块：把追踪轨迹换算成「行人 / 车辆」统计数量。
 
-核心算法（每帧对每条轨迹执行）：
-1. 取行人框底边中点 P_t（脚点），比检测框中心更接近"踩线"的真实位置；
-2. 用向量叉积判断 P_{t-1} 与 P_t 位于计数线 AB 的哪一侧：
-       cross(A, B, P) = (B.x-A.x)*(P.y-A.y) - (B.y-A.y)*(P.x-A.x)
-   同号同侧，异号则说明两点跨越了直线；
-3. 符号发生变化即判定为一次穿越，方向由符号变化的方向决定（对应 in / out）；
-4. 用 min_displacement（位移下限）与 cooldown（重复计数保护帧数）
-   抑制抖动、ID 跳变导致的重复计数。
+本模块提供两种计数器：
 
-方向约定（务必与 README 第 7.4 节一致）：
+1. ``EntryCounter``（当前主流程使用）
+   统计「首次进入统计区域」的目标：每条轨迹只计一次，并用「轨迹 ID +
+   空间/时间近邻匹配」抑制 ByteTrack 断轨后换 ID 造成的重复计数。
+   适合课程设计里"走进画面的算一个、不能重复计算"的需求。
+
+2. ``LineCounter``（保留的历史实现，可选）
+   经典越线计数：脚点从计数线一侧穿到另一侧时计一次，区分进/出。
+   它的几何算法完整保留，便于对比实验或扩展成"越线 + 区域"双模式。
+
+方向约定（LineCounter，务必与 README 第 7.4 节一致）：
     沿 A->B 方向看，脚点从「左侧」穿到「右侧」= in；反之为 out。
     对水平线 A(0,360) B(1280,360)：画面下方(y>360)为侧正，从上方走到下方 = in。
 """
@@ -17,11 +19,29 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from collections import Counter as _ClassVotes
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+from .classes import (
+    CATEGORIES,
+    CATEGORY_PERSON,
+    CATEGORY_VEHICLE,
+    DEFAULT_CLASSES,
+    category_of,
+    class_name,
+    class_name_cn,
+)
 from .tracker import Track
-from .utils import Line, Point, is_finite_point, segment_intersection
+from .utils import (
+    Line,
+    Point,
+    Rect,
+    iou_xyxy,
+    is_finite_point,
+    point_in_rect,
+    segment_intersection,
+)
 
 CANON_IN = "in"
 CANON_OUT = "out"
@@ -267,3 +287,320 @@ class LineCounter:
     def labels(self) -> Tuple[str, str]:
         """(in 的显示名, out 的显示名)。"""
         return self.positive_label, self.negative_label
+
+# ======================================================================
+# 区域进入计数（当前主流程）
+# ======================================================================
+
+
+@dataclass
+class EntryState:
+    """进入统计的对外快照，供可视化与日志读取。"""
+
+    counts: Dict[str, int] = field(
+        default_factory=lambda: {CATEGORY_PERSON: 0, CATEGORY_VEHICLE: 0}
+    )
+    class_counts: Dict[str, int] = field(
+        default_factory=lambda: {class_name(cid): 0 for cid in DEFAULT_CLASSES}
+    )
+    frame_index: int = 0
+
+    @property
+    def person_count(self) -> int:
+        return int(self.counts.get(CATEGORY_PERSON, 0))
+
+    @property
+    def vehicle_count(self) -> int:
+        return int(self.counts.get(CATEGORY_VEHICLE, 0))
+
+    @property
+    def total(self) -> int:
+        """累计进入的目标总数（行人与车辆之和）。"""
+        return sum(int(v) for v in self.counts.values())
+
+    def count_of(self, category: str) -> int:
+        return int(self.counts.get(category, 0))
+
+    def to_dict(self) -> dict:
+        return {
+            "person_count": self.person_count,
+            "vehicle_count": self.vehicle_count,
+            "total": self.total,
+            "class_counts": dict(self.class_counts),
+            "frame_index": self.frame_index,
+        }
+
+
+@dataclass
+class EntryEvent:
+    """一次"新目标进入统计区域"事件。"""
+
+    track_id: int
+    cls_id: int
+    category: str
+    frame_index: int
+    point: Point
+    timestamp_ms: int
+    person_total: int = 0
+    vehicle_total: int = 0
+    total: int = 0
+
+    @property
+    def class_name(self) -> str:
+        return class_name(self.cls_id)
+
+    @property
+    def class_name_cn(self) -> str:
+        return class_name_cn(self.cls_id)
+
+    def to_dict(self) -> dict:
+        return {
+            "track_id": self.track_id,
+            "cls_id": self.cls_id,
+            "class_name": self.class_name,
+            "category": self.category,
+            "frame_index": self.frame_index,
+            "point": list(self.point),
+            "timestamp_ms": self.timestamp_ms,
+            "person_total": self.person_total,
+            "vehicle_total": self.vehicle_total,
+            "total": self.total,
+        }
+
+
+@dataclass
+class _CountedObject:
+    """已计数目标的身份记录，用于跨 ID 去重。
+
+    同一个物理目标在 ByteTrack 断轨后可能获得新 ID；只要新轨迹出现在
+    旧轨迹最后一次位置的附近且时间间隔足够短，就把它映射到同一个对象，
+    不再重复累计。``track_ids`` 记录所有被合并进来的轨迹 ID，便于排查。
+    """
+
+    object_id: int
+    category: str
+    cls_id: int
+    center: Point
+    bbox: Tuple[float, float, float, float]
+    height: float
+    first_frame: int
+    last_frame: int
+    track_ids: Set[int] = field(default_factory=set)
+
+    def update(self, track: Track, frame_index: int) -> None:
+        self.center = track.center
+        self.bbox = tuple(float(v) for v in track.xyxy)
+        self.height = track.height
+        self.last_frame = int(frame_index)
+
+
+class EntryCounter:
+    """统计「首次进入画面/统计区域」的行人与车辆，同一目标只计一次。
+
+    计数条件（三个同时满足才计一次）：
+    1. 轨迹已连续出现 ``min_hits`` 帧（过滤偶发误检）；
+    2. 脚点落在 ``roi`` 内（roi=None 表示整帧）；
+    3. 该轨迹 ID 没有被计过，且不与最近计过的同类别目标空间重叠
+       （抑制断轨换 ID 造成的重复计数）。
+
+    去重逻辑不依赖外观特征（ReID），只用「上一次位置 + 时间间隔」：
+    ByteTrack 断轨后重新出现的框，通常在原框附近，且间隔只有几帧到
+    一两秒；而真正的新目标进入位置通常离已计目标更远，因此可以区分。
+    """
+
+    def __init__(
+        self,
+        roi: Optional[Rect] = None,
+        min_hits: int = 3,
+        dedupe_window_sec: float = 0.5,
+        dedupe_iou: float = 0.2,
+        dedupe_distance_ratio: float = 0.3,
+        fps: float = 25.0,
+        categories: Iterable[str] = CATEGORIES,
+    ):
+        """roi: (x1,y1,x2,y2) 像素；None 表示整帧；fps 用于把秒换算成帧。"""
+        if roi is not None:
+            if len(tuple(roi)) != 4:
+                raise ValueError(f"统计区域需要 4 个坐标，实际 {roi!r}")
+            x1, y1, x2, y2 = (float(v) for v in roi)
+            if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+                raise ValueError(f"统计区域坐标非法（NaN/inf）：{roi!r}")
+            if x2 <= x1 or y2 <= y1:
+                raise ValueError(f"统计区域必须满足 x2>x1 且 y2>y1：{roi!r}")
+            self.roi: Optional[Rect] = (x1, y1, x2, y2)
+        else:
+            self.roi = None
+
+        if int(min_hits) < 1:
+            raise ValueError("min_hits 必须 >= 1")
+        if float(dedupe_window_sec) < 0:
+            raise ValueError("dedupe_window_sec 不能为负")
+        if not 0.0 <= float(dedupe_iou) <= 1.0:
+            raise ValueError("dedupe_iou 必须在 [0,1] 内")
+        if float(dedupe_distance_ratio) < 0:
+            raise ValueError("dedupe_distance_ratio 不能为负")
+
+        self.min_hits = int(min_hits)
+        self.dedupe_iou = float(dedupe_iou)
+        self.dedupe_distance_ratio = float(dedupe_distance_ratio)
+        self.fps = float(fps) if fps and fps > 0 else 25.0
+        self.dedupe_window_sec = float(dedupe_window_sec)
+        self.dedupe_window_frames = max(0, int(round(self.dedupe_window_sec * self.fps)))
+        self.categories = tuple(categories)
+
+        self._state = EntryState()
+        self._objects: Dict[int, _CountedObject] = {}   # 任意 track_id -> 已计数对象
+        self._class_votes: Dict[int, _ClassVotes] = {}  # 未计数轨迹的类别投票
+        self._next_object_id = 1
+
+    # ------------------------------------------------------------------ 对外接口
+    def set_fps(self, fps: float) -> None:
+        """由 Pipeline 注入源视频帧率，用于换算时间窗口与事件时间戳。"""
+        if fps and fps > 0:
+            self.fps = float(fps)
+            self.dedupe_window_frames = max(0, int(round(self.dedupe_window_sec * self.fps)))
+
+    def update(self, tracks: List[Track], frame_index: int) -> List[EntryEvent]:
+        """处理一帧的所有轨迹，返回本帧新产生的进入事件。"""
+        events: List[EntryEvent] = []
+        frame_index = int(frame_index)
+
+        for track in tracks:
+            event = self._update_one(track, frame_index)
+            if event is not None:
+                events.append(event)
+
+        self._state.frame_index = frame_index
+        return events
+
+    def state(self) -> EntryState:
+        """返回状态副本，避免可视化/日志意外修改计数器内部数据。"""
+        return EntryState(
+            counts=dict(self._state.counts),
+            class_counts=dict(self._state.class_counts),
+            frame_index=self._state.frame_index,
+        )
+
+    def reset(self) -> None:
+        self._state = EntryState()
+        self._objects.clear()
+        self._class_votes.clear()
+        self._next_object_id = 1
+
+    # ------------------------------------------------------------------ 单条轨迹
+    def _update_one(self, track: Track, frame_index: int) -> Optional[EntryEvent]:
+        tid = getattr(track, "track_id", None)
+        if not isinstance(tid, int) or tid < 0:
+            return None
+
+        center = track.center
+        if not is_finite_point(center):
+            return None
+
+        obj = self._objects.get(tid)
+        if obj is not None:
+            # 已计数（或已判定为某个已计数对象的别名）：只刷新位置，绝不重复累计
+            obj.update(track, frame_index)
+            return None
+
+        # 未计数：先累计类别投票，等轨迹稳定后再决定它属于行人还是车辆
+        votes = self._class_votes.setdefault(tid, _ClassVotes())
+        votes[int(track.cls_id)] += 1
+
+        if track.age < self.min_hits:
+            return None
+        if not point_in_rect(center, self.roi):
+            return None
+
+        best_cls = votes.most_common(1)[0][0]
+        best_category = category_of(best_cls)
+        if best_category not in self.categories:
+            return None
+
+        # 断轨换 ID 去重：与最近计过的同类别目标比对
+        matched = self._find_match(track, best_category, frame_index)
+        if matched is not None:
+            matched.update(track, frame_index)
+            matched.track_ids.add(tid)
+            self._objects[tid] = matched
+            return None
+
+        obj = _CountedObject(
+            object_id=self._next_object_id,
+            category=best_category,
+            cls_id=int(best_cls),
+            center=center,
+            bbox=tuple(float(v) for v in track.xyxy),
+            height=track.height,
+            first_frame=frame_index,
+            last_frame=frame_index,
+            track_ids={tid},
+        )
+        self._next_object_id += 1
+        self._objects[tid] = obj
+
+        self._state.counts[best_category] = self._state.counts.get(best_category, 0) + 1
+        name = class_name(best_cls)
+        self._state.class_counts[name] = self._state.class_counts.get(name, 0) + 1
+
+        return EntryEvent(
+            track_id=tid,
+            cls_id=int(best_cls),
+            category=best_category,
+            frame_index=frame_index,
+            point=(float(center[0]), float(center[1])),
+            timestamp_ms=int(round(frame_index / self.fps * 1000)),
+            person_total=self._state.person_count,
+            vehicle_total=self._state.vehicle_count,
+            total=self._state.total,
+        )
+
+    def _find_match(
+        self, track: Track, category: str, frame_index: int
+    ) -> Optional[_CountedObject]:
+        """在最近计过的同类别目标中找"同一个物理目标"（断轨场景）。"""
+        if self.dedupe_window_frames <= 0:
+            return None
+
+        best: Optional[_CountedObject] = None
+        best_score = -1.0
+        track_h = max(track.height, 1.0)
+        for obj in self._objects.values():
+            if obj.category != category:
+                continue
+            gap = frame_index - obj.last_frame
+            if gap < 0 or gap > self.dedupe_window_frames:
+                continue
+
+            iou = iou_xyxy(track.xyxy, obj.bbox)
+            dx = track.center[0] - obj.center[0]
+            dy = track.center[1] - obj.center[1]
+            dist = math.hypot(dx, dy)
+            ref_h = max(track_h, obj.height, 1.0)
+            distance_ok = dist <= self.dedupe_distance_ratio * ref_h
+
+            if gap == 0:
+                # 两个目标在本帧同时出现：只有检测框高度重叠才可能是重复框，
+                # 不能仅凭"离得近"合并，否则并排走/并排开的两类目标会被漏计。
+                if iou < 0.5:
+                    continue
+            elif iou < self.dedupe_iou and not distance_ok:
+                continue
+
+            # 重叠越多、距离越近，越可能是同一个目标
+            score = max(iou, 0.0) + (1.0 - min(1.0, dist / (self.dedupe_distance_ratio * ref_h + 1e-9))) * 0.5
+            if score > best_score:
+                best = obj
+                best_score = score
+        return best
+
+    # ------------------------------------------------------------------ 诊断
+    @property
+    def counted_ids(self) -> List[int]:
+        """所有已计数轨迹 ID（含被合并的断轨别名）。"""
+        return sorted(self._objects.keys())
+
+    @property
+    def unique_object_count(self) -> int:
+        """去重后的物理目标数量（按对象记录计，不受别名影响）。"""
+        return len({id(o) for o in self._objects.values()})

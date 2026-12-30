@@ -2,6 +2,11 @@
 
 优先级：命令行显式参数 > configs/default.yaml > 代码内置默认值。
 命令行里未指定的参数（值为 None）不会覆盖配置文件，否则默认值会把 YAML 改回去。
+
+本版本的统计方式是「首次进入统计区域」计数，因此配置项集中在：
+- detector.classes：参与检测的 COCO 类别（默认行人 + 车辆）
+- counter.roi：统计区域，按原始视频分辨率填写
+- counter.min_hits / dedupe_*：进入确认与断轨去重参数
 """
 
 from __future__ import annotations
@@ -12,21 +17,36 @@ from typing import Any, Dict
 
 import yaml
 
+from .classes import DEFAULT_CLASSES
+
 # 内置默认值：YAML 缺字段时用它补齐，保证下游拿到的键一定存在
 DEFAULTS: Dict[str, Dict[str, Any]] = {
-    "source": {"path": "data/videos/demo.mp4", "loop": False, "max_frames": 0,
-               "skip_frames": 0, "resize": None},
-    "detector": {"model": "data/models/yolov8n.pt", "conf": 0.35, "iou": 0.5,
-                 "imgsz": 640, "device": "cpu", "classes": [0]},
+    "source": {
+        "path": "demo5.mp4", "loop": False, "max_frames": 0,
+        "skip_frames": 0, "resize": None,
+    },
+    "detector": {
+        "model": "data/models/yolov8n.pt", "conf": 0.25, "iou": 0.5,
+        "imgsz": 1280, "device": "cpu", "classes": list(DEFAULT_CLASSES),
+    },
     "tracker": {"config": "configs/bytetrack.yaml", "persist": True},
-    "counter": {"line": [40, 300, 680, 300], "count_mode": "both",
-                "positive_label": "进", "negative_label": "出",
-                "min_displacement": 4.0, "cooldown_sec": 1.5},
-    "visualizer": {"show": False, "draw_track_id": True, "draw_trail": True,
-                   "trail_length": 30, "line_color": [0, 255, 255],
-                   "color_in": [0, 200, 0], "color_out": [0, 0, 255]},
-    "output": {"dir": "output", "save_video": True, "video_codec": "mp4v",
-               "save_csv": True, "log_interval": 30},
+    "counter": {
+        "roi": [0, 140, 2550, 1450],
+        "min_hits": 3,
+        "dedupe_window_sec": 0.8,
+        "dedupe_iou": 0.2,
+        "dedupe_distance_ratio": 0.3,
+    },
+    "visualizer": {
+        "show": False, "draw_track_id": True, "draw_trail": True,
+        "trail_length": 30, "draw_roi": True, "font_scale": 0.55,
+        "roi_color": [0, 255, 255],
+        "display_width": 1280, "display_height": 0,
+    },
+    "output": {
+        "dir": "output", "save_video": True, "video_codec": "mp4v",
+        "save_csv": True, "log_interval": 30,
+    },
     "logging": {"level": "INFO", "console": True, "file": True},
 }
 
@@ -43,11 +63,15 @@ CLI_MAPPING: Dict[str, tuple] = {
     "device": ("detector", "device"),
     "classes": ("detector", "classes"),
     "tracker": ("tracker", "config"),
-    "line": ("counter", "line"),
-    "count_mode": ("counter", "count_mode"),
+    "roi": ("counter", "roi"),
+    "min_hits": ("counter", "min_hits"),
+    "dedupe_window": ("counter", "dedupe_window_sec"),
+    "dedupe_iou": ("counter", "dedupe_iou"),
+    "dedupe_distance": ("counter", "dedupe_distance_ratio"),
     "output_dir": ("output", "dir"),
     "save_video": ("output", "save_video"),
     "show": ("visualizer", "show"),
+    "display_width": ("visualizer", "display_width"),
     "log_interval": ("output", "log_interval"),
     "log_level": ("logging", "level"),
 }
@@ -119,11 +143,28 @@ class Config:
     def _validate(self) -> None:
         """把最容易写错的配置在启动时挡住，避免跑到一半才报错。"""
         det = self.detector
-        if not 0.0 <= float(det.get("conf", 0.35)) <= 1.0:
+        if not 0.0 <= float(det.get("conf", 0.25)) <= 1.0:
             raise ValueError(f"detector.conf 必须在 [0,1] 内：{det.get('conf')}")
-        if int(det.get("imgsz", 640)) <= 0 or int(det.get("imgsz", 640)) % 32 != 0:
+        if int(det.get("imgsz", 1280)) <= 0 or int(det.get("imgsz", 1280)) % 32 != 0:
             raise ValueError(f"detector.imgsz 必须是 32 的倍数：{det.get('imgsz')}")
-        if self.counter.get("count_mode") not in ("both", "in", "out"):
-            raise ValueError(f"counter.count_mode 只能是 both/in/out：{self.counter.get('count_mode')}")
-        if len(self.counter.get("line") or []) != 4:
-            raise ValueError(f"counter.line 必须有 4 个坐标：{self.counter.get('line')}")
+        if not det.get("classes"):
+            raise ValueError("detector.classes 不能为空，至少保留 person(0)")
+
+        cnt = self.counter
+        roi = cnt.get("roi")
+        if roi is not None:
+            if len(tuple(roi)) != 4:
+                raise ValueError(f"counter.roi 必须有 4 个坐标：{roi!r}")
+            x1, y1, x2, y2 = (float(v) for v in roi)
+            if x2 <= x1 or y2 <= y1:
+                raise ValueError(f"counter.roi 必须满足 x2>x1 且 y2>y1：{roi!r}")
+        if int(cnt.get("min_hits", 3)) < 1:
+            raise ValueError(f"counter.min_hits 必须 >= 1：{cnt.get('min_hits')}")
+        if float(cnt.get("dedupe_window_sec", 0.8)) < 0:
+            raise ValueError(f"counter.dedupe_window_sec 不能为负：{cnt.get('dedupe_window_sec')}")
+        if not 0.0 <= float(cnt.get("dedupe_iou", 0.2)) <= 1.0:
+            raise ValueError(f"counter.dedupe_iou 必须在 [0,1] 内：{cnt.get('dedupe_iou')}")
+        if float(cnt.get("dedupe_distance_ratio", 0.3)) < 0:
+            raise ValueError(
+                f"counter.dedupe_distance_ratio 不能为负：{cnt.get('dedupe_distance_ratio')}"
+            )

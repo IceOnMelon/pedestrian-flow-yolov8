@@ -10,10 +10,11 @@ import math
 import time
 from collections import deque
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 Point = Tuple[float, float]
 Line = Tuple[float, float, float, float]
+Rect = Tuple[float, float, float, float]
 
 VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv", ".flv", ".wmv", ".m4v")
 
@@ -40,6 +41,66 @@ def parse_line(text: str) -> Line:
         raise ValueError(f"计数线坐标必须是数字：{text!r}") from exc
     if (x1, y1) == (x2, y2):
         raise ValueError(f"计数线两端点重合，无法确定直线：{text!r}")
+    return x1, y1, x2, y2
+
+
+def parse_rect(text: str) -> Rect:
+    """解析 "x1,y1,x2,y2" 形式的矩形统计区域（像素，左上 + 右下）。
+
+    也接受 "none" / "full" 表示不限制区域（整帧）。
+
+    Raises:
+        ValueError: 字段数不是 4、无法转 float、或宽/高不为正。
+    """
+    raw = str(text).strip().lower()
+    if raw in ("none", "full", "off", ""):
+        raise ValueError("该字符串表示整帧区域，调用方应直接跳过解析")
+    parts = [s.strip() for s in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError(f"统计区域需要 4 个数字 x1,y1,x2,y2，实际收到 {len(parts)} 个：{text!r}")
+    try:
+        x1, y1, x2, y2 = (float(v) for v in parts)
+    except ValueError as exc:
+        raise ValueError(f"统计区域坐标必须是数字：{text!r}") from exc
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError(f"统计区域必须满足 x2>x1 且 y2>y1：{text!r}")
+    return x1, y1, x2, y2
+
+
+def point_in_rect(point: Point, rect: Optional[Rect]) -> bool:
+    """点是否落在矩形内（含边界）；rect 为 None 表示整帧，恒为 True。"""
+    if rect is None:
+        return True
+    x1, y1, x2, y2 = rect
+    px, py = point
+    return x1 <= px <= x2 and y1 <= py <= y2
+
+
+def iou_xyxy(a: Sequence[float], b: Sequence[float]) -> float:
+    """两个 (x1,y1,x2,y2) 框的 IoU，无重叠返回 0。"""
+    ax1, ay1, ax2, ay2 = (float(v) for v in a)
+    bx1, by1, bx2, by2 = (float(v) for v in b)
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def clamp_rect(rect: Rect, width: int, height: int) -> Rect:
+    """把矩形裁剪到画面范围内；裁剪后为空则退回整帧。"""
+    x1, y1, x2, y2 = rect
+    x1 = min(max(0.0, x1), float(width))
+    y1 = min(max(0.0, y1), float(height))
+    x2 = min(max(0.0, x2), float(width))
+    y2 = min(max(0.0, y2), float(height))
+    if x2 <= x1 or y2 <= y1:
+        return 0.0, 0.0, float(width), float(height)
     return x1, y1, x2, y2
 
 
